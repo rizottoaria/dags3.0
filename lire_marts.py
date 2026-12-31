@@ -43,6 +43,7 @@ rizottoaria__lire_marts
 from datetime import datetime, timedelta
 
 from airflow.sdk import dag, task
+from lire_alerts import on_task_failure
 
 CH_URL = "http://clickhouse:8123/"
 DB = "lire"
@@ -442,6 +443,30 @@ def build(password: str) -> None:
         print(t, r.text.strip())
 
 
+def alert_stale(password: str) -> None:
+    """Источники, которые не обновлялись больше суток (выгрузка не прошла или DAG не запускался) → Telegram."""
+    import html
+
+    import requests
+
+    from lire_alerts import tg_send
+
+    r = requests.post(
+        CH_URL,
+        params={"query": f"SELECT source, details, value FROM {DB}.mart_dq_issues "
+                         f"WHERE check_name = 'Данные не обновлялись больше суток' ORDER BY value DESC FORMAT TSV"},
+        auth=("dbt", password), timeout=60,
+    )
+    r.raise_for_status()
+    rows = [x.split("\t") for x in r.text.strip().splitlines() if x]
+    if not rows:
+        print("все источники свежие")
+        return
+    lines = "\n".join(f"• {html.escape(src)}: {html.escape(det)}" for src, det, _ in rows)
+    tg_send(f"⚠️ <b>lire: данные не обновились</b>\nВитрины пересобраны, но эти источники старше суток:\n{lines}")
+    print(lines)
+
+
 @dag(
     dag_id="rizottoaria__lire_marts",
     schedule="0 4 * * *",
@@ -449,7 +474,7 @@ def build(password: str) -> None:
     catchup=False,
     max_active_runs=1,
     tags=["lire", "marts", "clickhouse"],
-    default_args={"retries": 2, "retry_delay": timedelta(minutes=30)},
+    default_args={"retries": 2, "retry_delay": timedelta(minutes=30), "on_failure_callback": on_task_failure},
     doc_md=__doc__,
 )
 def lire_marts():
@@ -460,7 +485,13 @@ def lire_marts():
 
         build(Variable.get("CH_DBT_PASSWORD"))
 
-    build_marts()
+    @task(execution_timeout=timedelta(minutes=5), retries=0)
+    def check_freshness() -> None:
+        from airflow.sdk import Variable
+
+        alert_stale(Variable.get("CH_DBT_PASSWORD"))
+
+    build_marts() >> check_freshness()
 
 
 lire_marts()

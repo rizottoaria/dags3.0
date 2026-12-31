@@ -35,6 +35,7 @@ rizottoaria__lire_moysklad
 from datetime import datetime, timedelta
 
 from airflow.sdk import dag, task
+from lire_alerts import on_task_failure
 
 API = "https://api.moysklad.ru/api/remap/1.2"
 CH_URL = "http://clickhouse:8123/"
@@ -394,7 +395,7 @@ def save_positions(ch: CH, positions: list[dict], refreshed: set) -> None:
     catchup=False,
     max_active_runs=1,
     tags=["lire", "moysklad", "clickhouse"],
-    default_args={"retries": 3, "retry_delay": timedelta(minutes=20)},
+    default_args={"retries": 3, "retry_delay": timedelta(minutes=20), "on_failure_callback": on_task_failure},
     doc_md=__doc__,
 )
 def lire_moysklad():

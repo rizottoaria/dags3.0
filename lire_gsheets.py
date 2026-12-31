@@ -28,6 +28,7 @@ Google Таблица поставок Анютина/Лире («Поставк
 from datetime import datetime, timedelta
 
 from airflow.sdk import dag, task
+from lire_alerts import on_task_failure
 
 SHEET_ID = "1_4U9-E2KJ3N-H7AG5AS-mAZger4Ys2KLFpypRpbXQ_o"
 PLAN_FACT_ID = "1a-rzIYXPXza_NiScDjWK0l6E_3tdmptY7UGHkcetoP4"
@@ -282,7 +283,7 @@ def load(snapshot_at: str, sheet_id: str, password: str, plan_fact_id: str = PLA
     catchup=False,
     max_active_runs=1,
     tags=["lire", "gsheets", "clickhouse"],
-    default_args={"retries": 3, "retry_delay": timedelta(minutes=20)},
+    default_args={"retries": 3, "retry_delay": timedelta(minutes=20), "on_failure_callback": on_task_failure},
     doc_md=__doc__,
 )
 def lire_gsheets():

@@ -23,6 +23,7 @@ Wildberries (кабинеты Анютина и Лире) в ClickHouse на 185
 from datetime import date, datetime, timedelta
 
 from airflow.sdk import dag, task
+from lire_alerts import on_task_failure
 
 CH_URL = "http://clickhouse:8123/"
 DB = "lire"
@@ -395,7 +396,7 @@ def run(cab: str, token: str, ch: CH, snapshot_at: str) -> None:
     catchup=False,
     max_active_runs=1,
     tags=["lire", "wb", "clickhouse"],
-    default_args={"retries": 3, "retry_delay": timedelta(minutes=20)},
+    default_args={"retries": 3, "retry_delay": timedelta(minutes=20), "on_failure_callback": on_task_failure},
     doc_md=__doc__,
 )
 def lire_wb():
