@@ -412,11 +412,11 @@ def lire_moysklad():
         print(f"запросов к МоемуСкладу: {ms.calls}")
 
     @task(execution_timeout=timedelta(minutes=30))
-    def stock(logical_date=None) -> None:
+    def stock(logical_date=None, dag_run=None) -> None:
         from datetime import timezone
 
         ms, ch = clients()
-        snap = logical_date.astimezone(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+        snap = (logical_date or dag_run.run_after).astimezone(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
         rows = collect_stock(ms, snap)
         ch.q(_ddl("ms_stock_daily"))
         ch.q(f"DELETE FROM {DB}.ms_stock_daily WHERE snapshot_at = '{snap:%Y-%m-%d %H:%M:%S}'")

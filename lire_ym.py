@@ -223,12 +223,12 @@ def run(cab: str, key: str, ch: CH, snapshot_at: str, today: date) -> None:
 def lire_ym():
 
     @task(execution_timeout=timedelta(hours=2))
-    def load_ym(logical_date=None) -> None:
+    def load_ym(logical_date=None, dag_run=None) -> None:
         from datetime import timezone
 
         from airflow.sdk import Variable
 
-        snap = logical_date.astimezone(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+        snap = (logical_date or dag_run.run_after).astimezone(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
         ch = CH(Variable.get("CH_DBT_PASSWORD"))
         found = 0
         for cab in CABINETS:

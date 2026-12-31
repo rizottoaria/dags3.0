@@ -12,12 +12,15 @@ Wildberries (кабинеты Анютина и Лире) в ClickHouse на 185
                       Источник — асинхронный отчёт /api/v1/warehouse_remains (новый метод
                       stocks-report/wb-warehouses требует персональный или сервисный токен).
 - lire.wb_supplies, lire.wb_supply_goods — поставки FBW и товары в них (supplies-api).
+- lire.wb_realization — еженедельный отчёт о реализации (finance-api sales-reports/detailed, нужна категория
+                      токена «Финансы»): строка = операция (продажа, возврат, логистика, хранение, штраф, удержание).
+                      Ключ rrd_id. Каждый прогон перечитываются отчёты за последние REALIZATION_DAYS дней.
 
 Продажи и заказы грузятся инкрементально от последнего last_change_date минус сутки; первый
 прогон — с START_DATE. Даты WB — московское время, хранятся как есть в DateTime('Europe/Moscow').
 Креды: WB_TOKEN_ANUTINA / WB_TOKEN_LIRE, CH_DBT_PASSWORD.
 """
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 from airflow.sdk import dag, task
 
@@ -28,6 +31,11 @@ START_DATE = "2026-01-01"
 STAT = "https://statistics-api.wildberries.ru/api/v1/supplier"
 REMAINS = "https://seller-analytics-api.wildberries.ru/api/v1/warehouse_remains"
 SUPPLIES = "https://supplies-api.wildberries.ru/api/v1/supplies"
+FINANCE = "https://finance-api.wildberries.ru/api/finance/v1/sales-reports/detailed"
+REALIZATION_DAYS = 28
+REAL_NUM = ["retailPrice", "retailAmount", "retailPriceWithDisc", "ppvzSalesCommission", "ppvzReward", "forPay",
+            "acquiringFee", "deliveryService", "penalty", "additionalPayment", "rebillLogisticCost", "paidStorage",
+            "deduction", "paidAcceptance", "cashbackAmount", "installmentCofinancingAmount"]
 
 LOADED = "_loaded_at DateTime64(3, 'UTC') DEFAULT now64(3)"
 MSK = "DateTime('Europe/Moscow')"
@@ -63,6 +71,16 @@ DDL = {
         "vendor_code String, tech_size String, quantity Float64, accepted_quantity Nullable(Float64), json String",
         "MergeTree", "(cabinet, supply_id, preorder_id, barcode)", "WB: товары в поставках FBW, перезаписываются по поставке"),
 }
+DDL["wb_realization"] = (
+    "cabinet LowCardinality(String), report_id UInt64, rrd_id UInt64, date_from Date, date_to Date, "
+    f"create_date Nullable(Date), rr_date Nullable(Date), order_dt Nullable({MSK}), sale_dt Nullable({MSK}), "
+    "nm_id UInt64, barcode String, vendor_code String, tech_size String, subject String, doc_type_name String, "
+    "seller_oper_name String, bonus_type_name String, quantity Float64, delivery_amount Float64, "
+    "return_amount Float64, office_name String, delivery_method String, srid String, "
+    + ", ".join(f"{''.join('_' + ch.lower() if ch.isupper() else ch for ch in c)} Float64" for c in REAL_NUM)
+    + ", json String",
+    "ReplacingMergeTree(_loaded_at)", "(cabinet, rrd_id)",
+    "WB: отчёт о реализации по строкам; суммы в рублях, знак как у WB (doc_type_name Возврат — возврат)")
 STATUS_DONE = (5, 6)  # 5 — принято, 6 — отгружено на воротах: такие поставки больше не меняются
 # У /supplies/{id}/goods жёсткий лимит (WB просит ждать до 15 минут), поэтому товары перечитываются
 # только у поставок моложе GOODS_DAYS и не больше GOODS_PER_RUN поставок за прогон; остальное — в следующие дни.
@@ -240,6 +258,45 @@ def supplies(wb: WB, cab: str, known_done: set) -> tuple[list[dict], list[dict],
     return rows, goods, refreshed
 
 
+def _snake(c: str) -> str:
+    return "".join("_" + ch.lower() if ch.isupper() else ch for ch in c)
+
+
+def _d10(v):
+    return v[:10] if v else None
+
+
+def realization(wb: WB, cab: str, since: str, till: str) -> list[dict]:
+    """Еженедельные отчёты, пересекающиеся с [since, till]. Пагинация по rrdId до ответа 204, лимит 1 запрос/мин."""
+    import time
+
+    out, rrd = [], 0
+    while True:
+        page = wb.call("POST", FINANCE, json={"dateFrom": since, "dateTo": till, "limit": 100000, "rrdId": rrd,
+                                              "period": "weekly"}) or []
+        for x in page:
+            row = {"cabinet": cab, "report_id": x.get("reportId") or 0, "rrd_id": x["rrdId"],
+                   "date_from": x.get("dateFrom"), "date_to": x.get("dateTo"), "create_date": _d10(x.get("createDate")),
+                   "rr_date": _d10(x.get("rrDate")), "order_dt": x.get("orderDt") or None, "sale_dt": x.get("saleDt") or None,
+                   "nm_id": x.get("nmId") or 0, "barcode": str(x.get("sku") or ""), "vendor_code": x.get("vendorCode") or "",
+                   "tech_size": str(x.get("techSize") or ""), "subject": x.get("subjectName") or "",
+                   "doc_type_name": x.get("docTypeName") or "", "seller_oper_name": x.get("sellerOperName") or "",
+                   "bonus_type_name": x.get("bonusTypeName") or "", "quantity": x.get("quantity") or 0,
+                   "delivery_amount": x.get("deliveryAmount") or 0, "return_amount": x.get("returnAmount") or 0,
+                   "office_name": x.get("officeName") or "", "delivery_method": x.get("deliveryMethod") or "",
+                   "srid": x.get("srid") or "", "json": _json(x)}
+            for c in REAL_NUM:
+                try:
+                    row[_snake(c)] = float(x.get(c) or 0)
+                except (TypeError, ValueError):
+                    row[_snake(c)] = 0.0
+            out.append(row)
+        if not page:
+            return out
+        rrd = page[-1]["rrdId"]
+        time.sleep(61)
+
+
 class CH:
     def __init__(self, password: str):
         import requests
@@ -271,36 +328,65 @@ def run(cab: str, token: str, ch: CH, snapshot_at: str) -> None:
     for t in DDL:
         ch.q(_ddl(t))
 
-    for kind, table, conv in (("sales", "wb_sales", sale_row), ("orders", "wb_orders", order_row)):
-        last = ch.q(f"SELECT toString(max(last_change_date) - INTERVAL 1 DAY) FROM {DB}.{table} "
-                    f"WHERE cabinet = '{cabinet}' HAVING count() > 0").strip()
-        since = last.replace(" ", "T") if last else START_DATE
-        rows = [conv(cabinet, x) for x in stat_rows(wb, kind, since)]
-        ch.insert(table, rows)
-        ch.q(f"OPTIMIZE TABLE {DB}.{table} FINAL")
-        print(f"{cabinet} {table}: {len(rows)} строк с {since}")
+    failed = []
 
-    stock = remains_rows(wb, cabinet, snapshot_at)
-    ch.q(f"DELETE FROM {DB}.wb_stock_daily WHERE snapshot_at = '{snapshot_at}' AND cabinet = '{cabinet}'")
-    ch.insert("wb_stock_daily", stock)
-    print(f"{cabinet} wb_stock_daily: {len(stock)} строк")
+    try:
+        for kind, table, conv in (("sales", "wb_sales", sale_row), ("orders", "wb_orders", order_row)):
+            last = ch.q(f"SELECT toString(max(last_change_date) - INTERVAL 1 DAY) FROM {DB}.{table} "
+                        f"WHERE cabinet = '{cabinet}' HAVING count() > 0").strip()
+            since = last.replace(" ", "T") if last else START_DATE
+            rows = [conv(cabinet, x) for x in stat_rows(wb, kind, since)]
+            ch.insert(table, rows)
+            ch.q(f"OPTIMIZE TABLE {DB}.{table} FINAL")
+            print(f"{cabinet} {table}: {len(rows)} строк с {since}")
+    except RateLimited as e:
+        failed.append("продажи/заказы")
+        print(f"{cabinet} продажи/заказы: пропущено, {e}")
 
-    done = set()
-    for line in ch.q(f"SELECT DISTINCT s.supply_id, s.preorder_id FROM {DB}.wb_supplies s FINAL "
-                     f"JOIN (SELECT DISTINCT supply_id, preorder_id FROM {DB}.wb_supply_goods "
-                     f"WHERE cabinet = '{cabinet}') g USING (supply_id, preorder_id) "
-                     f"WHERE s.cabinet = '{cabinet}' AND s.status_id IN {STATUS_DONE} FORMAT TSV").splitlines():
-        a, b = line.split("\t")
-        done.add((int(a), int(b)))
-    heads, goods, refreshed = supplies(wb, cabinet, done)
-    ch.insert("wb_supplies", heads)
-    ch.q(f"OPTIMIZE TABLE {DB}.wb_supplies FINAL")
-    if refreshed:
-        cond = " OR ".join(f"(supply_id = {a} AND preorder_id = {b})" for a, b in refreshed)
-        ch.q(f"DELETE FROM {DB}.wb_supply_goods WHERE cabinet = '{cabinet}' AND ({cond})")
-    ch.insert("wb_supply_goods", goods)
-    print(f"{cabinet} wb_supplies: {len(heads)}, товары перечитаны у {len(refreshed)} поставок ({len(goods)} строк)")
+    try:
+        last = ch.q(f"SELECT max(date_to) FROM {DB}.wb_realization WHERE cabinet = '{cabinet}' HAVING count() > 0").strip()
+        today = snapshot_at[:10]
+        since = str(min(date.fromisoformat(last), date.fromisoformat(today)) - timedelta(days=REALIZATION_DAYS)) \
+            if last else START_DATE
+        real = realization(wb, cabinet, since, today)
+        ch.insert("wb_realization", real)
+        ch.q(f"OPTIMIZE TABLE {DB}.wb_realization FINAL")
+        print(f"{cabinet} wb_realization: {len(real)} строк с {since}")
+    except RateLimited as e:
+        failed.append("реализация")
+        print(f"{cabinet} реализация: пропущено, {e}")
 
+    try:
+        stock = remains_rows(wb, cabinet, snapshot_at)
+        ch.q(f"DELETE FROM {DB}.wb_stock_daily WHERE snapshot_at = '{snapshot_at}' AND cabinet = '{cabinet}'")
+        ch.insert("wb_stock_daily", stock)
+        print(f"{cabinet} wb_stock_daily: {len(stock)} строк")
+    except RateLimited as e:
+        failed.append("остатки")
+        print(f"{cabinet} остатки: пропущено, {e}")
+
+    try:
+        done = set()
+        for line in ch.q(f"SELECT DISTINCT s.supply_id, s.preorder_id FROM {DB}.wb_supplies s FINAL "
+                         f"JOIN (SELECT DISTINCT supply_id, preorder_id FROM {DB}.wb_supply_goods "
+                         f"WHERE cabinet = '{cabinet}') g USING (supply_id, preorder_id) "
+                         f"WHERE s.cabinet = '{cabinet}' AND s.status_id IN {STATUS_DONE} FORMAT TSV").splitlines():
+            a, b = line.split("\t")
+            done.add((int(a), int(b)))
+        heads, goods, refreshed = supplies(wb, cabinet, done)
+        ch.insert("wb_supplies", heads)
+        ch.q(f"OPTIMIZE TABLE {DB}.wb_supplies FINAL")
+        if refreshed:
+            cond = " OR ".join(f"(supply_id = {a} AND preorder_id = {b})" for a, b in refreshed)
+            ch.q(f"DELETE FROM {DB}.wb_supply_goods WHERE cabinet = '{cabinet}' AND ({cond})")
+        ch.insert("wb_supply_goods", goods)
+        print(f"{cabinet} wb_supplies: {len(heads)}, товары перечитаны у {len(refreshed)} поставок ({len(goods)} строк)")
+    except RateLimited as e:
+        failed.append("поставки")
+        print(f"{cabinet} поставки: пропущено, {e}")
+
+    if failed:
+        raise RateLimited(f"{cabinet}: не загружено из-за лимитов WB: {', '.join(failed)}")
 
 @dag(
     dag_id="rizottoaria__lire_wb",
@@ -315,12 +401,12 @@ def run(cab: str, token: str, ch: CH, snapshot_at: str) -> None:
 def lire_wb():
 
     @task(execution_timeout=timedelta(hours=2))
-    def load_wb(logical_date=None) -> None:
+    def load_wb(logical_date=None, dag_run=None) -> None:
         from datetime import timezone
 
         from airflow.sdk import Variable
 
-        snap = logical_date.astimezone(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+        snap = (logical_date or dag_run.run_after).astimezone(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
         ch = CH(Variable.get("CH_DBT_PASSWORD"))
         found = 0
         for cab in CABINETS:
