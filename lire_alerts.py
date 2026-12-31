@@ -16,17 +16,21 @@ import html
 
 
 def _var(name: str):
+    """Variable из задачи (airflow.sdk) или, вне задачи, напрямую из базы метаданных."""
     try:
         from airflow.sdk import Variable
 
-        return Variable.get(name, default=None)
+        v = Variable.get(name, default=None)
+        if v is not None:
+            return v
     except Exception:
-        try:
-            from airflow.models import Variable
+        pass
+    try:
+        from airflow.models import Variable
 
-            return Variable.get(name, default_var=None)
-        except Exception:
-            return None
+        return Variable.get(name, default_var=None)
+    except Exception:
+        return None
 
 
 def _chat_ids(token: str) -> list[str]:
