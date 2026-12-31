@@ -426,7 +426,18 @@ SELECT * FROM (
 
     f"CREATE OR REPLACE TABLE {DB}.mart_dq_issues ENGINE = MergeTree ORDER BY (source, check_name) "
     f"COMMENT 'Ошибки и несостыковки в источниках. DAG rizottoaria__lire_marts' "
-    f"AS SELECT now() AS checked_at, * FROM {DB}.v_dq_issues",
+    f"""AS SELECT now() AS checked_at, i.* EXCEPT (bc, ved_art), i.bc AS barcode,
+       coalesce(nullIf(trim(s.ms_article), ''), nullIf(v.ved_article, ''), nullIf(i.ved_art, ''), '(без артикула)') AS article,
+       coalesce(nullIf(s.ms_name, ''), nullIf(trim(ifNull(i.object_name, '')), ''), i.object_key) AS product
+    FROM (SELECT *,
+                 if(match(object_key, '^[0-9]{{8,14}}$'), object_key,
+                    extract(concat(object_key, ' ', ifNull(object_name, ''), ' ', ifNull(details, '')), '([0-9]{{12,14}})')) AS bc,
+                 if(source = 'ВЭД реестр', replaceRegexpOne(ifNull(object_name, ''), '^[^ ]+-[0-9]+ +', ''), '') AS ved_art
+          FROM {DB}.v_dq_issues) i
+    LEFT JOIN {DB}.mart_sku s ON s.barcode = i.bc
+    LEFT JOIN (SELECT barcode, any(article) AS ved_article FROM {DB}.v_gs_ved_registry
+               WHERE barcode != '' AND article != '' GROUP BY barcode) v ON v.barcode = i.bc
+    SETTINGS join_use_nulls = 1""",
 ]
 
 
