@@ -48,6 +48,11 @@ from lire_alerts import on_task_failure
 CH_URL = "http://clickhouse:8123/"
 DB = "lire"
 
+# WB отдаёт часть баркодов в 14-значном виде с ведущим нулём (04660520870017), а в МоёмСкладе у карточки
+# записан 13-значный (4660520870017). Если баркода нет в МоёмСкладе, а без нуля он есть, берём без нуля.
+WB_BC = ("if(length(barcode) = 14 AND startsWith(barcode, '0') AND NOT has(msb, barcode) "
+         "AND has(msb, substring(barcode, 2)), substring(barcode, 2), barcode)")
+
 STATEMENTS = [
     # ---------------------------------------------------------------- SKU
     f"""CREATE OR REPLACE VIEW {DB}.v_sku AS
@@ -110,7 +115,8 @@ WHERE book = 'plan_fact' AND sheet = 'ВЭД реестр' AND (data['Артик
 
     # ---------------------------------------------------------------- дневной факт
     f"""CREATE OR REPLACE VIEW {DB}.v_fact_daily AS
-WITH oz_cls AS (
+WITH (SELECT groupUniqArray(barcode) FROM {DB}.v_sku) AS msb,
+oz_cls AS (
     SELECT toString(id) AS component,
            multiIf(name IN ('Acquiring', 'CorrectionCommission'), 'commission',
                    match(name, '(?i)promot|payperclick|review|mailing'), 'ads',
@@ -138,7 +144,7 @@ f AS (
            sum(penalty + deduction + paid_acceptance - additional_payment) AS other_fees_rub,
            toFloat64(0) AS stock_qty, toFloat64(0) AS transit_qty, toFloat64(0) AS ordered_qty,
            toFloat64(0) AS ms_mirror_qty, toFloat64(0) AS own_cost_rub
-    FROM {DB}.wb_realization FINAL
+    FROM (SELECT * REPLACE ({WB_BC} AS barcode) FROM {DB}.wb_realization FINAL)
     WHERE rr_date IS NOT NULL
     GROUP BY date, cabinet, barcode
 
@@ -199,7 +205,7 @@ f AS (
            0, 0, 0, 0, 0, 0, 0, 0, 0,
            sumIf(quantity, warehouse_kind = 'warehouse'), sumIf(quantity, warehouse_kind IN ('to_client', 'from_client')),
            0, 0, 0
-    FROM {DB}.wb_stock_daily
+    FROM (SELECT * REPLACE ({WB_BC} AS barcode) FROM {DB}.wb_stock_daily)
     WHERE warehouse_kind != 'total'
     GROUP BY toDate(snapshot_at), cabinet, warehouse_name, barcode
 
