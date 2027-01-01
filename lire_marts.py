@@ -417,6 +417,7 @@ SELECT * FROM (
         SELECT 'МойСклад: остатки' AS src, toDate(max(snapshot_at)) AS d FROM {DB}.ms_stock_daily
         UNION ALL SELECT 'WB: остатки', toDate(max(snapshot_at)) FROM {DB}.wb_stock_daily
         UNION ALL SELECT 'WB: отчёт о реализации', max(date_to) + 7 FROM {DB}.wb_realization
+        UNION ALL SELECT 'WB: продажи', toDate(max(last_change_date)) FROM {DB}.wb_sales
         UNION ALL SELECT 'Ozon: остатки', toDate(max(snapshot_at)) FROM {DB}.oz_stock_daily
         UNION ALL SELECT 'Ozon: отправления', toDate(max(in_process_at)) FROM {DB}.oz_postings
         UNION ALL SELECT 'Яндекс Маркет: остатки', toDate(max(snapshot_at)) FROM {DB}.ym_stock_daily

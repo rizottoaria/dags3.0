@@ -1,8 +1,18 @@
 """
 rizottoaria__lire_wb
 
-Wildberries (кабинеты Анютина и Лире) в ClickHouse на 185, база lire. Раз в день в 00:00 UTC.
+Wildberries (кабинеты Анютина и Лире) в ClickHouse на 185, база lire. Запуск каждый час (HH:05 UTC).
 Кабинет подключается, когда в Airflow есть Variable WB_TOKEN_<КАБИНЕТ> (кладёт set_marketplace_keys.ps1).
+
+Лимиты WB зависят от типа токена. У базового: продажи 1 запрос в 2 ч, заказы 1 в 3 ч, отчёт о реализации
+2 в сутки (интервал 12 ч), остатки 4 в час; у персонального почти всё 1 запрос в минуту. Поэтому загрузка
+разбита на блоки (продажи, заказы, реализация, остатки, поставки) и каждый ведёт своё состояние в
+lire.wb_api_state: до какого времени WB его заблокировал (next_allowed_at), с какого места продолжать
+(cursor) и за какой день он уже загружен (done_day). Ежечасный прогон берёт только то, что уже можно:
+заблокированные блоки пропускает, недогруженные продолжает с курсора, загруженные сегодня не трогает.
+Каждая страница пишется в ClickHouse сразу, поэтому блокировка посреди выгрузки ничего не теряет.
+Блокировка WB — не ошибка: задача не падает. Если блок так и не догрузился, через сутки это видно в
+проверке свежести витрин (DAG rizottoaria__lire_marts) и в Telegram.
 
 - lire.wb_sales     — продажи и возвраты (statistics-api /api/v1/supplier/sales). Ключ cabinet + sale_id,
                       последняя версия по last_change_date. Возвраты: sale_id начинается с R, суммы < 0.
@@ -96,25 +106,32 @@ def _ddl(table: str) -> str:
 
 
 class RateLimited(Exception):
-    pass
+    def __init__(self, url: str, wait: float):
+        super().__init__(f"{url}: WB просит ждать {wait:.0f} с")
+        self.wait = wait
 
 
 class WB:
+    """Запросы к WB. Короткие паузы (≤ max_wait) выжидает сам, длинные блокировки отдаёт наверх (RateLimited)."""
+
     def __init__(self, token: str):
         import requests
 
         self.s = requests.Session()
         self.s.headers["Authorization"] = token
+        self.last_headers: dict = {}
 
-    def call(self, method: str, url: str, max_wait: float = 900, **kw):
+    def call(self, method: str, url: str, max_wait: float = 65, **kw):
         import time
 
-        for _ in range(10):
+        for _ in range(6):
             r = self.s.request(method, url, timeout=300, **kw)
+            self.last_headers = r.headers
             if r.status_code == 429:
-                wait = float(r.headers.get("X-Ratelimit-Retry", 60))
+                wait = float(r.headers.get("X-Ratelimit-Retry") or r.headers.get("X-Ratelimit-Reset") or 60)
+                print(f"429 {url.split('/api/')[-1]}: ждать {wait:.0f} с")
                 if wait > max_wait:
-                    raise RateLimited(f"{url}: WB просит ждать {wait:.0f} с")
+                    raise RateLimited(url, wait)
                 time.sleep(wait + 1)
                 continue
             if r.status_code >= 500:
@@ -127,6 +144,19 @@ class WB:
             return r.json()
         raise RuntimeError(f"WB {url}: превышено число повторов")
 
+    def pause(self, url: str, min_sleep: float = 61) -> None:
+        """Пауза перед следующей страницей. Если лимит исчерпан надолго (базовый токен) — RateLimited."""
+        import time
+
+        h = self.last_headers
+        if str(h.get("X-Ratelimit-Remaining", "1")) == "0":
+            reset = float(h.get("X-Ratelimit-Reset") or h.get("X-Ratelimit-Retry") or min_sleep)
+            if reset > 90:
+                raise RateLimited(url, reset)
+            time.sleep(max(reset + 1, min_sleep))
+        else:
+            time.sleep(min_sleep)
+
 
 def _json(x: dict) -> str:
     import json
@@ -136,23 +166,6 @@ def _json(x: dict) -> str:
 
 def _dt(v):
     return v[:19].replace("T", " ") if v and not v.startswith("0001") else None
-
-
-def stat_rows(wb: WB, kind: str, since: str) -> list[dict]:
-    """sales/orders с lastChangeDate >= since. Страница до 80 тыс. строк, следующая — от последнего lastChangeDate."""
-    import time
-
-    out, seen = [], set()
-    while True:
-        page = wb.call("GET", f"{STAT}/{kind}", params={"dateFrom": since}) or []
-        fresh = [x for x in page if (x.get("saleID") or x.get("srid"), x["lastChangeDate"]) not in seen]
-        for x in fresh:
-            seen.add((x.get("saleID") or x.get("srid"), x["lastChangeDate"]))
-        out += fresh
-        if len(page) < 80000 or not fresh:
-            return out
-        since = page[-1]["lastChangeDate"]
-        time.sleep(61)  # лимит statistics-api: 1 запрос в минуту
 
 
 def sale_row(cab: str, x: dict) -> dict:
@@ -267,35 +280,23 @@ def _d10(v):
     return v[:10] if v else None
 
 
-def realization(wb: WB, cab: str, since: str, till: str) -> list[dict]:
-    """Еженедельные отчёты, пересекающиеся с [since, till]. Пагинация по rrdId до ответа 204, лимит 1 запрос/мин."""
-    import time
-
-    out, rrd = [], 0
-    while True:
-        page = wb.call("POST", FINANCE, json={"dateFrom": since, "dateTo": till, "limit": 100000, "rrdId": rrd,
-                                              "period": "weekly"}) or []
-        for x in page:
-            row = {"cabinet": cab, "report_id": x.get("reportId") or 0, "rrd_id": x["rrdId"],
-                   "date_from": x.get("dateFrom"), "date_to": x.get("dateTo"), "create_date": _d10(x.get("createDate")),
-                   "rr_date": _d10(x.get("rrDate")), "order_dt": x.get("orderDt") or None, "sale_dt": x.get("saleDt") or None,
-                   "nm_id": x.get("nmId") or 0, "barcode": str(x.get("sku") or ""), "vendor_code": x.get("vendorCode") or "",
-                   "tech_size": str(x.get("techSize") or ""), "subject": x.get("subjectName") or "",
-                   "doc_type_name": x.get("docTypeName") or "", "seller_oper_name": x.get("sellerOperName") or "",
-                   "bonus_type_name": x.get("bonusTypeName") or "", "quantity": x.get("quantity") or 0,
-                   "delivery_amount": x.get("deliveryAmount") or 0, "return_amount": x.get("returnAmount") or 0,
-                   "office_name": x.get("officeName") or "", "delivery_method": x.get("deliveryMethod") or "",
-                   "srid": x.get("srid") or "", "json": _json(x)}
-            for c in REAL_NUM:
-                try:
-                    row[_snake(c)] = float(x.get(c) or 0)
-                except (TypeError, ValueError):
-                    row[_snake(c)] = 0.0
-            out.append(row)
-        if not page:
-            return out
-        rrd = page[-1]["rrdId"]
-        time.sleep(61)
+def realization_row(cab: str, x: dict) -> dict:
+    row = {"cabinet": cab, "report_id": x.get("reportId") or 0, "rrd_id": x["rrdId"],
+           "date_from": x.get("dateFrom"), "date_to": x.get("dateTo"), "create_date": _d10(x.get("createDate")),
+           "rr_date": _d10(x.get("rrDate")), "order_dt": x.get("orderDt") or None, "sale_dt": x.get("saleDt") or None,
+           "nm_id": x.get("nmId") or 0, "barcode": str(x.get("sku") or ""), "vendor_code": x.get("vendorCode") or "",
+           "tech_size": str(x.get("techSize") or ""), "subject": x.get("subjectName") or "",
+           "doc_type_name": x.get("docTypeName") or "", "seller_oper_name": x.get("sellerOperName") or "",
+           "bonus_type_name": x.get("bonusTypeName") or "", "quantity": x.get("quantity") or 0,
+           "delivery_amount": x.get("deliveryAmount") or 0, "return_amount": x.get("returnAmount") or 0,
+           "office_name": x.get("officeName") or "", "delivery_method": x.get("deliveryMethod") or "",
+           "srid": x.get("srid") or "", "json": _json(x)}
+    for c in REAL_NUM:
+        try:
+            row[_snake(c)] = float(x.get(c) or 0)
+        except (TypeError, ValueError):
+            row[_snake(c)] = 0.0
+    return row
 
 
 class CH:
@@ -323,85 +324,176 @@ class CH:
                    body)
 
 
-def run(cab: str, token: str, ch: CH, snapshot_at: str) -> None:
+STATE_DDL = (f"CREATE TABLE IF NOT EXISTS {DB}.wb_api_state (cabinet LowCardinality(String), block LowCardinality(String), "
+             "next_allowed_at DateTime('UTC'), cursor String, done_day Date, note String, "
+             "updated_at DateTime64(3, 'UTC') DEFAULT now64(3)) ENGINE = ReplacingMergeTree(updated_at) "
+             "ORDER BY (cabinet, block) COMMENT 'WB: состояние загрузки по блокам (блокировки, курсоры). "
+             "DAG rizottoaria__lire_wb'")
+STAT_PAGE = 80000
+REAL_PAGE = 100000
+
+
+class State:
+    def __init__(self, ch: "CH", cabinet: str):
+        import json
+
+        self.ch, self.cab = ch, cabinet
+        self.rows = {}
+        for line in ch.q(f"SELECT block, toString(next_allowed_at), cursor, toString(done_day), note "
+                         f"FROM {DB}.wb_api_state FINAL WHERE cabinet = '{cabinet}' FORMAT JSONCompactEachRow").splitlines():
+            b, nxt, cur, done, note = json.loads(line)
+            self.rows[b] = {"next": nxt, "cursor": cur, "done": done, "note": note}
+
+    def get(self, block: str) -> dict:
+        return self.rows.get(block, {"next": "1970-01-01 00:00:00", "cursor": "", "done": "1970-01-01", "note": ""})
+
+    def save(self, block: str, **kw) -> None:
+        st = dict(self.get(block), **kw)
+        self.rows[block] = st
+        self.ch.insert("wb_api_state", [{"cabinet": self.cab, "block": block, "next_allowed_at": st["next"],
+                                          "cursor": st["cursor"], "done_day": st["done"], "note": st["note"][:500]}])
+
+
+def _utc_now() -> datetime:
+    from datetime import timezone
+
+    return datetime.now(timezone.utc).replace(tzinfo=None, microsecond=0)
+
+
+def load_stat(wb: WB, ch: "CH", state: State, cabinet: str, kind: str, table: str, conv, today: str) -> str:
+    st = state.get(kind)
+    if st["done"] == today and not st["cursor"]:
+        return "уже загружено сегодня"
+    since = st["cursor"]
+    if not since:
+        last = ch.q(f"SELECT toString(max(last_change_date) - INTERVAL 1 DAY) FROM {DB}.{table} "
+                    f"WHERE cabinet = '{cabinet}' HAVING count() > 0").strip()
+        since = last.replace(" ", "T") if last else START_DATE
+    total = 0
+    while True:
+        page = wb.call("GET", f"{STAT}/{kind}", params={"dateFrom": since}) or []
+        if page:
+            ch.insert(table, [conv(cabinet, x) for x in page])
+            total += len(page)
+        if len(page) < STAT_PAGE:
+            ch.q(f"OPTIMIZE TABLE {DB}.{table} FINAL")
+            state.save(kind, cursor="", done=today, note=f"{total} строк")
+            return f"{total} строк, догружено"
+        since = page[-1]["lastChangeDate"]
+        state.save(kind, cursor=since, note=f"выгрузка по страницам, последняя с {since}")
+        wb.pause(f"{STAT}/{kind}")
+
+
+def load_realization(wb: WB, ch: "CH", state: State, cabinet: str, today: str) -> str:
+    import json
+
+    st = state.get("realization")
+    if st["done"] == today and not st["cursor"]:
+        return "уже загружено сегодня"
+    if st["cursor"]:
+        cur = json.loads(st["cursor"])
+    else:
+        last = ch.q(f"SELECT max(date_to) FROM {DB}.wb_realization WHERE cabinet = '{cabinet}' HAVING count() > 0").strip()
+        since = str(min(date.fromisoformat(last), date.fromisoformat(today)) - timedelta(days=REALIZATION_DAYS)) \
+            if last else START_DATE
+        cur = {"since": since, "till": today, "rrd": 0}
+    total = 0
+    while True:
+        page = wb.call("POST", FINANCE, json={"dateFrom": cur["since"], "dateTo": cur["till"], "limit": REAL_PAGE,
+                                              "rrdId": cur["rrd"], "period": "weekly"}) or []
+        if page:
+            ch.insert("wb_realization", [realization_row(cabinet, x) for x in page])
+            total += len(page)
+        if len(page) < REAL_PAGE:  # последняя страница: лишний запрос до 204 не тратим
+            ch.q(f"OPTIMIZE TABLE {DB}.wb_realization FINAL")
+            state.save("realization", cursor="", done=today, note=f"{total} строк с {cur['since']}")
+            return f"{total} строк с {cur['since']}, догружено"
+        cur["rrd"] = page[-1]["rrdId"]
+        state.save("realization", cursor=json.dumps(cur), note=f"выгрузка по страницам, rrdId {cur['rrd']}")
+        wb.pause(FINANCE)
+
+
+def load_stock(wb: WB, ch: "CH", state: State, cabinet: str, today: str, snapshot_at: str) -> str:
+    if state.get("stock")["done"] == today:
+        return "уже загружено сегодня"
+    stock = remains_rows(wb, cabinet, snapshot_at)
+    ch.q(f"DELETE FROM {DB}.wb_stock_daily WHERE snapshot_at = '{snapshot_at}' AND cabinet = '{cabinet}'")
+    ch.insert("wb_stock_daily", stock)
+    state.save("stock", cursor="", done=today, note=f"{len(stock)} строк")
+    return f"{len(stock)} строк"
+
+
+def load_supplies(wb: WB, ch: "CH", state: State, cabinet: str, today: str) -> str:
+    if state.get("supplies")["done"] == today:
+        return "уже загружено сегодня"
+    done = set()
+    for line in ch.q(f"SELECT DISTINCT s.supply_id, s.preorder_id FROM {DB}.wb_supplies s FINAL "
+                     f"JOIN (SELECT DISTINCT supply_id, preorder_id FROM {DB}.wb_supply_goods "
+                     f"WHERE cabinet = '{cabinet}') g USING (supply_id, preorder_id) "
+                     f"WHERE s.cabinet = '{cabinet}' AND s.status_id IN {STATUS_DONE} FORMAT TSV").splitlines():
+        a, b = line.split("\t")
+        done.add((int(a), int(b)))
+    heads, goods, refreshed = supplies(wb, cabinet, done)
+    ch.insert("wb_supplies", heads)
+    ch.q(f"OPTIMIZE TABLE {DB}.wb_supplies FINAL")
+    if refreshed:
+        cond = " OR ".join(f"(supply_id = {a} AND preorder_id = {b})" for a, b in refreshed)
+        ch.q(f"DELETE FROM {DB}.wb_supply_goods WHERE cabinet = '{cabinet}' AND ({cond})")
+    ch.insert("wb_supply_goods", goods)
+    state.save("supplies", cursor="", done=today, note=f"{len(heads)} поставок, товары у {len(refreshed)}")
+    return f"{len(heads)} поставок, товары перечитаны у {len(refreshed)} ({len(goods)} строк)"
+
+
+def run(cab: str, token: str, ch: "CH", snapshot_at: str) -> list[str]:
+    """Один проход по блокам. Возвращает список блоков, упавших с настоящей ошибкой (не лимитом)."""
     wb = WB(token)
     cabinet = cab.lower()
     for t in DDL:
         ch.q(_ddl(t))
+    ch.q(STATE_DDL)
+    state = State(ch, cabinet)
+    today = snapshot_at[:10]
+    blocks = [
+        ("sales", lambda: load_stat(wb, ch, state, cabinet, "sales", "wb_sales", sale_row, today)),
+        ("orders", lambda: load_stat(wb, ch, state, cabinet, "orders", "wb_orders", order_row, today)),
+        ("realization", lambda: load_realization(wb, ch, state, cabinet, today)),
+        ("stock", lambda: load_stock(wb, ch, state, cabinet, today, snapshot_at)),
+        ("supplies", lambda: load_supplies(wb, ch, state, cabinet, today)),
+    ]
+    errors = []
+    for block, fn in blocks:
+        nxt = state.get(block)["next"]
+        now = _utc_now()
+        if nxt > now.strftime("%Y-%m-%d %H:%M:%S"):
+            print(f"{cabinet} {block}: WB заблокировал до {nxt} UTC, пропуск")
+            continue
+        try:
+            print(f"{cabinet} {block}: {fn()}")
+        except RateLimited as e:
+            until = (now + timedelta(seconds=e.wait + 60)).strftime("%Y-%m-%d %H:%M:%S")
+            state.save(block, next=until)
+            print(f"{cabinet} {block}: лимит WB, следующая попытка после {until} UTC ({e})")
+        except Exception as e:  # noqa: BLE001 — один блок не должен ронять остальные
+            import traceback
 
-    failed = []
+            traceback.print_exc()
+            errors.append(f"{block}: {type(e).__name__}: {e}"[:400])
+    return errors
 
-    try:
-        for kind, table, conv in (("sales", "wb_sales", sale_row), ("orders", "wb_orders", order_row)):
-            last = ch.q(f"SELECT toString(max(last_change_date) - INTERVAL 1 DAY) FROM {DB}.{table} "
-                        f"WHERE cabinet = '{cabinet}' HAVING count() > 0").strip()
-            since = last.replace(" ", "T") if last else START_DATE
-            rows = [conv(cabinet, x) for x in stat_rows(wb, kind, since)]
-            ch.insert(table, rows)
-            ch.q(f"OPTIMIZE TABLE {DB}.{table} FINAL")
-            print(f"{cabinet} {table}: {len(rows)} строк с {since}")
-    except RateLimited as e:
-        failed.append("продажи/заказы")
-        print(f"{cabinet} продажи/заказы: пропущено, {e}")
-
-    try:
-        last = ch.q(f"SELECT max(date_to) FROM {DB}.wb_realization WHERE cabinet = '{cabinet}' HAVING count() > 0").strip()
-        today = snapshot_at[:10]
-        since = str(min(date.fromisoformat(last), date.fromisoformat(today)) - timedelta(days=REALIZATION_DAYS)) \
-            if last else START_DATE
-        real = realization(wb, cabinet, since, today)
-        ch.insert("wb_realization", real)
-        ch.q(f"OPTIMIZE TABLE {DB}.wb_realization FINAL")
-        print(f"{cabinet} wb_realization: {len(real)} строк с {since}")
-    except RateLimited as e:
-        failed.append("реализация")
-        print(f"{cabinet} реализация: пропущено, {e}")
-
-    try:
-        stock = remains_rows(wb, cabinet, snapshot_at)
-        ch.q(f"DELETE FROM {DB}.wb_stock_daily WHERE snapshot_at = '{snapshot_at}' AND cabinet = '{cabinet}'")
-        ch.insert("wb_stock_daily", stock)
-        print(f"{cabinet} wb_stock_daily: {len(stock)} строк")
-    except RateLimited as e:
-        failed.append("остатки")
-        print(f"{cabinet} остатки: пропущено, {e}")
-
-    try:
-        done = set()
-        for line in ch.q(f"SELECT DISTINCT s.supply_id, s.preorder_id FROM {DB}.wb_supplies s FINAL "
-                         f"JOIN (SELECT DISTINCT supply_id, preorder_id FROM {DB}.wb_supply_goods "
-                         f"WHERE cabinet = '{cabinet}') g USING (supply_id, preorder_id) "
-                         f"WHERE s.cabinet = '{cabinet}' AND s.status_id IN {STATUS_DONE} FORMAT TSV").splitlines():
-            a, b = line.split("\t")
-            done.add((int(a), int(b)))
-        heads, goods, refreshed = supplies(wb, cabinet, done)
-        ch.insert("wb_supplies", heads)
-        ch.q(f"OPTIMIZE TABLE {DB}.wb_supplies FINAL")
-        if refreshed:
-            cond = " OR ".join(f"(supply_id = {a} AND preorder_id = {b})" for a, b in refreshed)
-            ch.q(f"DELETE FROM {DB}.wb_supply_goods WHERE cabinet = '{cabinet}' AND ({cond})")
-        ch.insert("wb_supply_goods", goods)
-        print(f"{cabinet} wb_supplies: {len(heads)}, товары перечитаны у {len(refreshed)} поставок ({len(goods)} строк)")
-    except RateLimited as e:
-        failed.append("поставки")
-        print(f"{cabinet} поставки: пропущено, {e}")
-
-    if failed:
-        raise RateLimited(f"{cabinet}: не загружено из-за лимитов WB: {', '.join(failed)}")
 
 @dag(
     dag_id="rizottoaria__lire_wb",
-    schedule="0 0 * * *",
+    schedule="5 * * * *",
     start_date=datetime(2026, 12, 30),
     catchup=False,
     max_active_runs=1,
     tags=["lire", "wb", "clickhouse"],
-    default_args={"retries": 3, "retry_delay": timedelta(minutes=20), "on_failure_callback": on_task_failure},
+    default_args={"retries": 0, "on_failure_callback": on_task_failure},
     doc_md=__doc__,
 )
 def lire_wb():
 
-    @task(execution_timeout=timedelta(hours=2))
+    @task(execution_timeout=timedelta(minutes=55))
     def load_wb(logical_date=None, dag_run=None) -> None:
         from datetime import timezone
 
@@ -409,14 +501,16 @@ def lire_wb():
 
         snap = (logical_date or dag_run.run_after).astimezone(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
         ch = CH(Variable.get("CH_DBT_PASSWORD"))
-        found = 0
+        found, errors = 0, []
         for cab in CABINETS:
             token = Variable.get(f"WB_TOKEN_{cab}", default=None)
             if token:
                 found += 1
-                run(cab, token, ch, snap.strftime("%Y-%m-%d %H:%M:%S"))
+                errors += [f"{cab}: {e}" for e in run(cab, token, ch, snap.strftime("%Y-%m-%d %H:%M:%S"))]
         if not found:
             raise RuntimeError("Нет ни одного WB_TOKEN_<КАБИНЕТ> в Variables")
+        if errors:
+            raise RuntimeError("Ошибки загрузки WB: " + "; ".join(errors))
 
     load_wb()
 

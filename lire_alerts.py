@@ -80,6 +80,43 @@ def tg_send(text: str) -> bool:
     return ok
 
 
+DEDUP_HOURS = 6
+
+
+def _set_var(name: str, value: str) -> None:
+    try:
+        from airflow.sdk import Variable
+
+        Variable.set(name, value)
+        return
+    except Exception:
+        pass
+    try:
+        from airflow.models import Variable
+
+        Variable.set(name, value)
+    except Exception as e:  # noqa: BLE001
+        print(f"не удалось сохранить {name}:", e)
+
+
+def _seen_recently(key: str) -> bool:
+    """Та же ошибка того же DAG'а за последние DEDUP_HOURS часов уже отправлялась (ежечасные DAG'и не спамят)."""
+    import json
+    import time
+
+    try:
+        seen = json.loads(_var("LIRE_TG_DEDUP") or "{}")
+    except ValueError:
+        seen = {}
+    now = time.time()
+    seen = {k: t for k, t in seen.items() if now - t < DEDUP_HOURS * 3600}
+    if key in seen:
+        return True
+    seen[key] = now
+    _set_var("LIRE_TG_DEDUP", json.dumps(seen, ensure_ascii=False))
+    return False
+
+
 def on_task_failure(context) -> None:
     try:
         ti = context.get("ti") or context.get("task_instance")
@@ -90,6 +127,11 @@ def on_task_failure(context) -> None:
         run_id = getattr(run, "run_id", "")
         err = context.get("exception")
         err_text = f"{type(err).__name__}: {err}" if err else "нет текста ошибки"
+        import re
+
+        if _seen_recently(f"{dag_id}|{task_id}|" + re.sub(r"[0-9]+", "#", err_text)[:200]):
+            print("такая же ошибка уже отправлялась, алерт пропущен")
+            return
         text = (
             f"❌ <b>lire: ошибка обновления базы</b>\n"
             f"DAG: <code>{html.escape(dag_id)}</code>\n"
