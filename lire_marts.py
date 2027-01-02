@@ -445,6 +445,30 @@ SELECT * FROM (
     LEFT JOIN (SELECT barcode, any(article) AS ved_article FROM {DB}.v_gs_ved_registry
                WHERE barcode != '' AND article != '' GROUP BY barcode) v ON v.barcode = i.bc
     SETTINGS join_use_nulls = 1""",
+
+    # ---------------------------------------------------------------- баркоды WB, которых нет в МоёмСкладе
+    f"""CREATE OR REPLACE VIEW {DB}.v_wb_barcodes_for_ms AS
+WITH info AS (
+    SELECT barcode, anyIf(supplier_article, supplier_article != '') AS supplier_article,
+           anyIf(tech_size, tech_size != '') AS tech_size, any(nm_id) AS nm_id, anyIf(subject, subject != '') AS subject
+    FROM (SELECT barcode, supplier_article, tech_size, nm_id, subject FROM {DB}.wb_sales
+          UNION ALL SELECT barcode, '', tech_size, nm_id, subject FROM {DB}.wb_stock_daily)
+    WHERE barcode != '' GROUP BY barcode)
+SELECT multiIf(match(lower(d.product), ' 3$'), 'Набор по 3', match(lower(d.product), ' 5$'), 'Набор по 5', 'Прочее')
+         AS set_group,
+       multiIf(set_group = 'Набор по 3', 'Создать карточку набора по 3 с этим баркодом',
+               set_group = 'Набор по 5', 'Добавить баркод в карточку набора «… Готов» нужного размера',
+               'Найти товар в МоёмСкладе и добавить баркод или пропустить') AS todo,
+       i.supplier_article AS supplier_article, i.tech_size AS tech_size,
+       if(length(d.barcode) = 14 AND startsWith(d.barcode, '0'), substring(d.barcode, 2), d.barcode) AS ms_barcode,
+       d.barcode AS wb_barcode, toString(i.nm_id) AS nm_id, i.subject AS subject,
+       toInt64(d.value) AS sold_90d,
+       toInt64OrZero(extract(d.details, 'остаток на последний день: (-?[0-9]+)')) AS wb_stock,
+       d.checked_at AS checked_at
+FROM {DB}.mart_dq_issues AS d
+LEFT JOIN info AS i ON i.barcode = d.barcode
+WHERE d.source = 'WB' AND d.check_name = 'Баркод площадки не найден в МоёмСкладе'
+SETTINGS join_use_nulls = 0""",
 ]
 
 
